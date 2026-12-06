@@ -52,7 +52,33 @@ import argparse
 import base64
 import contextlib
 import difflib
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: emulate flock with a 1-byte msvcrt region lock
+    import msvcrt
+
+    class fcntl:  # noqa: N801 - drop-in for the few calls agy makes
+        LOCK_SH, LOCK_EX, LOCK_UN = 1, 2, 8
+
+        @staticmethod
+        def flock(fd, op):
+            pos = os.lseek(fd, 0, os.SEEK_CUR)
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                if op & fcntl.LOCK_UN:
+                    try:
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                else:  # shared locks degrade to exclusive; LK_LOCK retries for ~10s
+                    while True:
+                        try:
+                            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                            break
+                        except OSError:
+                            time.sleep(0.05)
+            finally:
+                os.lseek(fd, pos, os.SEEK_SET)
 import getpass
 import hashlib
 import io
@@ -87,6 +113,7 @@ _check_python_version()
 import textwrap
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import wave
 from dataclasses import dataclass
@@ -97,8 +124,14 @@ __version__ = "0.1.2"
 
 AGY_HOME = Path(os.environ.get("AGY_BRIDGE_HOME") or (Path.home() / ".gemini" / "antigravity")).expanduser()
 _INIT_AGY_HOME = AGY_HOME
-AGENTAPI = AGY_HOME / "bin" / "agentapi"
-APP_LANGUAGE_SERVER = Path("/Applications/Antigravity.app/Contents/Resources/bin/language_server")
+IS_WINDOWS = os.name == "nt"
+if IS_WINDOWS:
+    _app_home = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    APP_LANGUAGE_SERVER = _app_home / "Programs" / "Antigravity" / "resources" / "bin" / "language_server.exe"
+    AGENTAPI = Path(os.environ.get("AGY_AGENTAPI") or APP_LANGUAGE_SERVER)
+else:
+    APP_LANGUAGE_SERVER = Path("/Applications/Antigravity.app/Contents/Resources/bin/language_server")
+    AGENTAPI = Path(os.environ.get("AGY_AGENTAPI") or (AGY_HOME / "bin" / "agentapi"))
 CALL_TIMEOUT = int(os.environ.get("AGY_BRIDGE_TIMEOUT", "20"))
 DUMMY_CONV = "00000000-0000-0000-0000-000000000000"
 
@@ -156,13 +189,46 @@ class Daemon:
 
 
 def _run(cmd, timeout=10, env=None, input=None):
-    kwargs = {"capture_output": True, "text": True, "timeout": timeout, "env": env}
+    kwargs = {"capture_output": True, "text": True, "timeout": timeout, "env": env,
+              "encoding": "utf-8", "errors": "replace"}
+    if IS_WINDOWS:
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     if input is not None:
         kwargs["input"] = input
     return subprocess.run(cmd, **kwargs)
 
 
+def _powershell(script: str) -> str:
+    """Windows discovery. Output stays in memory: it may contain a session token."""
+    root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    exe = root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    prefix = ("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+              "$ErrorActionPreference = 'Stop'; ")
+    try:
+        r = _run([str(exe), "-NoProfile", "-NonInteractive", "-Command", prefix + script])
+    except (OSError, subprocess.TimeoutExpired):
+        die("Windows process discovery is unavailable or timed out.", EXIT_NO_DAEMON)
+    if r.returncode:
+        die("Windows process discovery failed; no process output was logged.", EXIT_NO_DAEMON)
+    return r.stdout.strip()
+
+
+def _ps_json_list(raw: str) -> list:
+    if not raw:
+        return []
+    try:
+        rows = json.loads(raw)
+    except ValueError:
+        die("Windows discovery returned invalid metadata.", EXIT_NO_DAEMON)
+    if rows is None:
+        return []
+    return rows if isinstance(rows, list) else [rows]
+
+
 def _ps_command(pid: int) -> str:
+    if IS_WINDOWS:
+        return _powershell(
+            f"(Get-CimInstance Win32_Process -Filter \"ProcessId={int(pid)}\").CommandLine")
     r = _run(["ps", "-p", str(pid), "-o", "command="])
     return r.stdout.strip()
 
@@ -178,6 +244,16 @@ def _flag_value(cmdline: str, flag: str) -> str:
 
 
 def _listen_ports(pid: int) -> list:
+    if IS_WINDOWS:
+        raw = _powershell(
+            f"@(Get-NetTCPConnection -State Listen -OwningProcess {int(pid)} "
+            "-ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort "
+            "-Unique) | ConvertTo-Json -Compress")
+        try:
+            return list(dict.fromkeys(int(v) for v in _ps_json_list(raw)
+                                      if v is not None and 0 < int(v) <= 65535))
+        except (TypeError, ValueError):
+            die("Windows port discovery returned invalid metadata.", EXIT_NO_DAEMON)
     r = _run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", str(pid)])
     ports = []
     for line in r.stdout.splitlines()[1:]:
@@ -236,6 +312,9 @@ def _classify(raw: str) -> str:
 
 def _agentapi_command() -> list:
     """Prefer Google's wrapper; newer macOS installs may only ship its subcommand."""
+    # Windows ships agentapi as a subcommand of language_server.exe.
+    if IS_WINDOWS and AGENTAPI.is_file():
+        return [str(AGENTAPI)] + (["agentapi"] if AGENTAPI.name.lower() == "language_server.exe" else [])
     if AGENTAPI.is_file() and os.access(AGENTAPI, os.X_OK):
         return [str(AGENTAPI)]
     if sys.platform == "darwin" and APP_LANGUAGE_SERVER.is_file() and os.access(APP_LANGUAGE_SERVER, os.X_OK):
@@ -257,6 +336,38 @@ def _agentapi(port: int, token: str, args: list, timeout=CALL_TIMEOUT, extra_env
     return raw, _classify(raw), None
 
 
+def _daemon_processes() -> list:
+    """(pid, command line) for every language_server process."""
+    if IS_WINDOWS:
+        rows = _ps_json_list(_powershell(
+            "Get-CimInstance Win32_Process -Filter \"Name='language_server.exe'\" | "
+            "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"))
+        try:
+            return [(int(r["ProcessId"]), str(r.get("CommandLine") or "")) for r in rows]
+        except (TypeError, ValueError, KeyError):
+            die("Windows process discovery returned invalid metadata.", EXIT_NO_DAEMON)
+    # On macOS, pgrep excludes ancestors of the calling process unless -a is passed,
+    # which hid the live daemon when agy ran inside an Antigravity agent shell.
+    pgrep_cmd = ["pgrep", "-a", "-f", "language_server"] if sys.platform == "darwin" else ["pgrep", "-f", "language_server"]
+    r = _run(pgrep_cmd)
+    return [(int(p), _ps_command(int(p))) for p in r.stdout.split()]
+
+
+def _hub_file_token(pid: int):
+    """Antigravity >= 2.30 passes the token over stdin (--read_host_bridge_token_from_stdin)
+    and publishes it in <AGY_HOME>/daemon/hub_<port>.json. Only a file naming this exact
+    live pid is accepted, so a stale file from an earlier daemon is never used."""
+    for path in sorted((AGY_HOME / "daemon").glob("hub_*.json")):
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        tok = d.get("csrfToken") if isinstance(d, dict) else None
+        if d.get("pid") == pid and isinstance(tok, str) and tok:
+            return tok
+    return None
+
+
 def discover(quiet=False) -> Daemon:
     """Find the live daemon: pid -> csrf token (from process args) -> ports -> proven gRPC port.
 
@@ -267,15 +378,9 @@ def discover(quiet=False) -> Daemon:
     if forced_port and forced_token:
         return Daemon(pid=0, port=int(forced_port), token=forced_token, version="forced")
 
-    # On macOS, pgrep excludes ancestors of the calling process unless -a is passed,
-    # which hid the live daemon when agy ran inside an Antigravity agent shell.
-    pgrep_cmd = ["pgrep", "-a", "-f", "language_server"] if sys.platform == "darwin" else ["pgrep", "-f", "language_server"]
-    r = _run(pgrep_cmd)
-    pids = [int(p) for p in r.stdout.split()]
     candidates = []
-    for pid in pids:
-        cmd = _ps_command(pid)
-        token = _flag_value(cmd, "--csrf_token")
+    for pid, cmd in _daemon_processes():
+        token = _flag_value(cmd, "--csrf_token") or _hub_file_token(pid)
         if not token:
             continue
         score = 0
@@ -285,7 +390,7 @@ def discover(quiet=False) -> Daemon:
         version = _flag_value(cmd, "--override_ide_version") or "?"
         candidates.append((score, pid, token, version))
     if not candidates:
-        die("Antigravity daemon not running (no language_server with --csrf_token found).\n"
+        die("Antigravity daemon not running (no language_server with a usable csrf token found).\n"
             "Open the Antigravity app (hub) and retry.", EXIT_NO_DAEMON)
 
     candidates.sort(reverse=True)
@@ -1479,9 +1584,29 @@ def _ledger_path() -> Path:
 
 
 @contextlib.contextmanager
+def _windows_sidecar_lock(p: Path):
+    with open(p.with_name(p.name + ".lock"), "a+b") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
 def _ledger_lock(p: Path):
     """Hold an exclusive flock on the live ledger inode across reads/writes/replaces."""
     p.parent.mkdir(parents=True, exist_ok=True)
+    if IS_WINDOWS:
+        # Windows cannot replace a file that is open, so the lock lives on a sidecar
+        # and callers close the ledger handle before os.replace.
+        with _windows_sidecar_lock(p):
+            f = open(p, "a+", encoding="utf-8")
+            try:
+                yield f
+            finally:
+                f.close()
+        return
     while True:
         f = open(p, "a+", encoding="utf-8")
         fcntl.flock(f.fileno(), fcntl.LOCK_EX)
@@ -1575,6 +1700,10 @@ def _read_ledger() -> list:
     p = _ledger_path()
     if not p.is_file():
         return []
+    if IS_WINDOWS:
+        with _windows_sidecar_lock(p):
+            text = p.read_text(encoding="utf-8", errors="replace")
+        return _fold_ledger(_parse_ledger_lines(text, p))
     with open(p, "r", encoding="utf-8", errors="replace") as f:
         fcntl.flock(f.fileno(), fcntl.LOCK_SH)
         try:
@@ -1592,6 +1721,8 @@ def _rewrite_ledger_under_lock(mutate_fn):
         if mutate_fn(rows):
             tmp = p.with_name(p.name + ".agy-tmp")
             tmp.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in rows), encoding="utf-8")
+            if IS_WINDOWS:
+                f.close()
             os.replace(tmp, p)
 
 
@@ -2831,6 +2962,22 @@ def _api_account() -> str:
     return os.environ.get("AGY_API_KEY_ACCOUNT") or getpass.getuser()
 
 
+def _windows_credential(account: str) -> str:
+    """Windows Credential Manager via the optional keyring package (service, account)."""
+    try:
+        import keyring
+    except ImportError:
+        return ""
+    for service in API_KEY_SERVICES:
+        try:
+            k = keyring.get_password(service, account) or ""
+        except Exception:
+            k = ""
+        if k.strip():
+            return k.strip()
+    return ""
+
+
 def _api_key(required=True) -> str:
     """Env override first (explicit intent beats stored state), then the Keychain.
     Read fresh per run and never returned to any output path — same discipline the
@@ -2838,6 +2985,12 @@ def _api_key(required=True) -> str:
     env = os.environ.get("GEMINI_API_KEY", "").strip()
     if env:
         return env
+    if IS_WINDOWS:
+        k = _windows_credential(_api_account())
+        if k or not required:
+            return k
+        die("gemini api key not found: set GEMINI_API_KEY or store it in Windows Credential "
+            f"Manager (keyring {API_KEY_SERVICES[0]}/{_api_account()})", EXIT_AUTH)
     account = _api_account()
     for service in API_KEY_SERVICES:
         for cmd in (
@@ -2859,6 +3012,9 @@ def _api_key_present() -> bool:
     """Attribute-only Keychain presence check (never passes `-w` and never prompts to unlock)."""
     if os.environ.get("GEMINI_API_KEY", "").strip():
         return True
+    if IS_WINDOWS:
+        k = _windows_credential(_api_account())
+        return bool(k)
     account = _api_account()
     for service in API_KEY_SERVICES:
         for cmd in (
