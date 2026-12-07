@@ -620,10 +620,37 @@ def cmd_status(_args):
         API_BASE))
 
 
-def cmd_ls(_args):
+def cmd_ls(args):
+    as_json = bool(getattr(args, "json", False))
     convs = _conversations()
     if not convs:
-        print("no conversations found")
+        if as_json:
+            print(json.dumps({"conversations": []}, indent=2, ensure_ascii=False))
+        else:
+            print("no conversations found")
+        return
+    if as_json:
+        rows = []
+        for cid, fmt, path in convs:
+            mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if fmt == "pb":
+                rows.append({"id": cid, "format": "pb", "steps": None, "modified": mtime,
+                             "title": "", "legacy": True})
+                continue
+            _steps, total = _steps_ro(path, limit=1)
+            arts = _artifacts(cid)
+            title = ""
+            for _name, summary, _up, user_facing in arts:
+                if summary:
+                    title = summary
+                    if user_facing:
+                        break
+            if not title and arts:
+                title = arts[0][0]
+            rows.append({"id": cid, "format": "db",
+                         "steps": total if isinstance(total, int) else None,
+                         "modified": mtime, "title": title})
+        print(json.dumps({"conversations": rows}, indent=2, ensure_ascii=False))
         return
     print(f"{'ID':<14} {'FMT':<4} {'STEPS':>6} {'MODIFIED':<17} TITLE")
     for cid, fmt, path in convs:
@@ -646,17 +673,49 @@ def cmd_ls(_args):
 
 
 def cmd_show(args):
+    as_json = bool(getattr(args, "json", False))
     cid = _resolve_conv(args.conversation)
     d = discover()
     raw, kind, err = _agentapi(d.port, d.token, ["get-conversation-metadata", cid])
     daemon_ok = kind == "ok" and not err
+    ran, rerr = _generator_models(d, cid)
+    arts = _artifacts(cid)
+    db = _agy_home() / "conversations" / f"{cid}.db"
+    steps, total = _steps_ro(db, limit=args.steps) if db.exists() else ([], None)
+    tasks_dir = _brain_dir(cid) / ".system_generated" / "tasks"
+    task_logs = sorted(str(p) for p in tasks_dir.glob("*.log")) if tasks_dir.is_dir() else []
+    tp = _transcript_path(cid)
+    if as_json:
+        meta = None
+        if daemon_ok:
+            try:
+                meta = json.loads(raw)
+            except (json.JSONDecodeError, ValueError):
+                meta = raw
+        out = {
+            "conversationId": cid,
+            "metadata": meta,
+            "daemon_error": None if daemon_ok else {"kind": kind, "detail": err or _short_err(raw)},
+            "ran_models": [{"model": rm, "displayName": disp} for rm, disp in ran],
+            "ran_models_error": rerr or None,
+            "brain_dir": str(_brain_dir(cid)),
+            "artifacts": [{"name": name, "summary": summary, "updated": updated, "userFacing": uf}
+                          for name, summary, updated, uf in arts],
+            "total_steps": total,
+            "steps": steps,
+            "task_logs": task_logs,
+            "transcript": str(tp) if tp.exists() else None,
+        }
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        if not daemon_ok:
+            sys.exit(_exit_code_for(kind))
+        return
     print(f"== metadata ({cid}) ==")
     if daemon_ok:
         _print_json(raw)
     else:
         print(f"  daemon call failed ({kind}): {err or _short_err(raw)}")
     # What ACTUALLY ran, from the daemon — the requested model is not evidence.
-    ran, rerr = _generator_models(d, cid)
     print("\n== models that ran ==")
     if rerr:
         print(f"  unavailable ({rerr})")
@@ -668,7 +727,6 @@ def cmd_show(args):
             counts[r] = counts.get(r, 0) + 1
         for (response_model, display), n in counts.items():
             print(f"  {display or '?'} ({response_model})  x{n}")
-    arts = _artifacts(cid)
     print(f"\n== brain artifacts ({len(arts)}) ==  [{_brain_dir(cid)}]")
     for name, summary, updated, _uf in arts:
         line = f"  {name}"
@@ -677,18 +735,12 @@ def cmd_show(args):
         print(line)
         if summary:
             print(f"      {summary[:100]}")
-    db = _agy_home() / "conversations" / f"{cid}.db"
     if db.exists():
-        steps, total = _steps_ro(db, limit=args.steps)
         print(f"\n== last steps ({len(steps)} of {total}; raw enum ints — mapping not public) ==")
         for s in steps:
             print(f"  idx {s['idx']:>4}  type={s['step_type']:<4} status={s['status']}")
-    tasks_dir = _brain_dir(cid) / ".system_generated" / "tasks"
-    if tasks_dir.is_dir():
-        logs = list(tasks_dir.glob("*.log"))
-        if logs:
-            print(f"\n== background task logs ==  {len(logs)} file(s) in {tasks_dir}")
-    tp = _transcript_path(cid)
+    if task_logs:
+        print(f"\n== background task logs ==  {len(task_logs)} file(s) in {tasks_dir}")
     if tp.exists():
         print(f"\ntranscript: {tp}  (agy tail {cid[:8]})")
     if not daemon_ok:
@@ -886,7 +938,15 @@ def _inspect_skill_target(target: Path, src_bytes):
 WINGMAN_PROFILES = ("default", "scoped")
 
 
-def _wingman_hooks(profile: str = "default") -> dict:
+def _wingman_hook_command(event: str, plugin_dir: Path = None, python_exe: str = None) -> str:
+    if sys.platform == "win32":
+        py = str(python_exe or sys.executable)
+        hook_py = (Path(plugin_dir).resolve() if plugin_dir is not None else _wingman_source_dir().resolve()) / "hook.py"
+        return subprocess.list2cmdline([py, str(hook_py), event])
+    return f"./hook.sh {event}"
+
+
+def _wingman_hooks(profile: str = "default", plugin_dir: Path = None, python_exe: str = None) -> dict:
     """Generate the hooks.json dict for the requested wingman profile."""
     if profile not in WINGMAN_PROFILES:
         raise ValueError(f"unknown wingman profile: {profile!r}")
@@ -898,7 +958,7 @@ def _wingman_hooks(profile: str = "default") -> dict:
                 "hooks": [
                     {
                         "type": "command",
-                        "command": "./hook.sh PreToolUse",
+                        "command": _wingman_hook_command("PreToolUse", plugin_dir, python_exe),
                         "timeout": 5,
                     }
                 ],
@@ -907,14 +967,14 @@ def _wingman_hooks(profile: str = "default") -> dict:
     spec["Stop"] = [
         {
             "type": "command",
-            "command": "./hook.sh Stop",
+            "command": _wingman_hook_command("Stop", plugin_dir, python_exe),
             "timeout": 5,
         }
     ]
     spec["PreInvocation"] = [
         {
             "type": "command",
-            "command": "./hook.sh PreInvocation",
+            "command": _wingman_hook_command("PreInvocation", plugin_dir, python_exe),
             "timeout": 5,
         }
     ]
@@ -938,11 +998,12 @@ def _file_sha256_or_none(path: Path):
     return None
 
 
-def _wingman_hooks_text(profile: str) -> str:
-    return json.dumps(_wingman_hooks(profile), indent=2, ensure_ascii=False) + "\n"
+def _wingman_hooks_text(profile: str, plugin_dir: Path = None, python_exe: str = None) -> str:
+    return json.dumps(_wingman_hooks(profile, plugin_dir=plugin_dir, python_exe=python_exe),
+                      indent=2, ensure_ascii=False) + "\n"
 
 
-def _wingman_source_digest(profile: str):
+def _wingman_source_digest(profile: str, plugin_dir: Path = None, python_exe: str = None):
     """sha256 per file of what install-plugin would copy now (hooks.json generated), or None."""
     src = _wingman_source_dir()
     if not src.is_dir():
@@ -950,7 +1011,9 @@ def _wingman_source_digest(profile: str):
     out = {f: _file_sha256_or_none(src / f) for f in ("plugin.json", "hook.sh", "hook.py")}
     if all(v is None for v in out.values()):
         return None
-    out["hooks.json"] = hashlib.sha256(_wingman_hooks_text(profile).encode("utf-8")).hexdigest()
+    out["hooks.json"] = hashlib.sha256(
+        _wingman_hooks_text(profile, plugin_dir=plugin_dir, python_exe=python_exe).encode("utf-8")
+    ).hexdigest()
     out["skills/agy/SKILL.md"] = _file_sha256_or_none(_agy_skill_source())
     return out
 
@@ -974,7 +1037,11 @@ def _wingman_install_drift(ws: dict) -> dict:
     ij = ws.get("install_json") or {}
     recorded = ij.get("sha256") if isinstance(ij.get("sha256"), dict) else None
     actual = _wingman_copy_digest(ws.get("installed_dir"))
-    source = _wingman_source_digest(ws.get("profile") or "default")
+    source = _wingman_source_digest(
+        ws.get("profile") or "default",
+        plugin_dir=ws.get("installed_dir"),
+        python_exe=ws.get("python_target") or sys.executable,
+    )
     modified = bool(recorded is not None and actual is not None
                     and any(recorded[f] != actual.get(f) for f in recorded))
     outdated = bool(source is not None and actual is not None
@@ -1773,8 +1840,35 @@ def _resolve_adopt_id(raw_id: str, daemon: Daemon, daemon_ids: set) -> str:
     die(f"no conversation matches '{raw_id}' (see: agy ls)")
 
 
-def _cmd_ledger_list():
+def _ledger_entry_flags(e: dict) -> list:
+    flags = []
+    if e.get("adopted"):
+        flags.append("adopted")
+    if e.get("kept"):
+        flags.append("kept")
+    if e.get("deleted"):
+        flags.append("deleted")
+    if e.get("reconciled"):
+        flags.append("reconciled")
+    if not e.get("deleted") and not e.get("adopted") and (
+        e.get("verified") is False or e.get("event") == "dispatched"
+    ):
+        flags.append("unverified")
+    return flags
+
+
+def _cmd_ledger_list(as_json: bool = False):
     entries = _read_ledger()
+    if as_json:
+        rows = []
+        for e in entries:
+            flags = _ledger_entry_flags(e)
+            row = dict(e)
+            row["flags"] = flags
+            row["status"] = ",".join(flags) or "active"
+            rows.append(row)
+        print(json.dumps({"path": str(_ledger_path()), "entries": rows}, indent=2, ensure_ascii=False))
+        return
     if not entries:
         print(f"ledger is empty ({_ledger_path()})")
         return
@@ -1790,25 +1884,13 @@ def _cmd_ledger_list():
         else:
             req = "-"
         ran = str(e.get("ran_model") or "-")[:24]
-        flags = []
-        if e.get("adopted"):
-            flags.append("adopted")
-        if e.get("kept"):
-            flags.append("kept")
-        if e.get("deleted"):
-            flags.append("deleted")
-        if e.get("reconciled"):
-            flags.append("reconciled")
-        if not e.get("deleted") and not e.get("adopted") and (
-            e.get("verified") is False or e.get("event") == "dispatched"
-        ):
-            flags.append("unverified")
+        flags = _ledger_entry_flags(e)
         flag_s = ",".join(flags) or "active"
         title = str(e.get("title") or "")[:40]
         print(f"{cid[:12]:<14} {ts:<20} {req:<24} {ran:<24} {flag_s:<16} {title}")
 
 
-def _cmd_ledger_adopt(ids: list):
+def _cmd_ledger_adopt(ids: list, as_json: bool = False):
     d = discover()
     traj_data, _tkind, _tdet = _rpc("GetAllCascadeTrajectories", {}, d)
     traj_map = (_unwrap(traj_data).get("trajectorySummaries") or {}) if traj_data else {}
@@ -1827,6 +1909,7 @@ def _cmd_ledger_adopt(ids: list):
 
     existing = _read_ledger()
     known_ids = {str(e.get("conversationId") or "") for e in existing}
+    adopted = []
     for raw_id in ids:
         cid = _resolve_adopt_id(raw_id, d, daemon_ids)
         if cid in known_ids:
@@ -1860,7 +1943,11 @@ def _cmd_ledger_adopt(ids: list):
         }
         _append_ledger(entry)
         known_ids.add(cid)
-        print(f"adopted {cid} ({title or 'untitled'})")
+        adopted.append(entry)
+        if not as_json:
+            print(f"adopted {cid} ({title or 'untitled'})")
+    if as_json:
+        print(json.dumps({"adopted": adopted}, indent=2, ensure_ascii=False))
 
 
 def _reconcile_ledger(entries: list, records: dict) -> list:
@@ -1893,13 +1980,19 @@ def _reconcile_ledger(entries: list, records: dict) -> list:
     return reconciled
 
 
-def _cmd_ledger_reconcile():
+def _cmd_ledger_reconcile(as_json: bool = False):
     entries = _read_ledger()
     if not entries:
-        print(f"ledger is empty ({_ledger_path()})")
+        if as_json:
+            print(json.dumps({"reconciled": []}, indent=2, ensure_ascii=False))
+        else:
+            print(f"ledger is empty ({_ledger_path()})")
         return
     if not any(e.get("conversationId") and not e.get("deleted") for e in entries):
-        print("ledger is up to date (0 reconciled)")
+        if as_json:
+            print(json.dumps({"reconciled": []}, indent=2, ensure_ascii=False))
+        else:
+            print("ledger is up to date (0 reconciled)")
         return
     d = discover()
     records, kind, detail, (had_traj, had_search) = _daemon_trajectories(d)
@@ -1908,6 +2001,9 @@ def _cmd_ledger_reconcile():
     if not (had_traj and had_search):
         die("cannot reconcile: both GetAllCascadeTrajectories and SearchConversations must succeed", EXIT_ERR)
     reconciled = _reconcile_ledger(entries, records)
+    if as_json:
+        print(json.dumps({"reconciled": reconciled}, indent=2, ensure_ascii=False))
+        return
     for e in reconciled:
         cid = str(e.get("conversationId") or "")
         print(f"reconciled {cid} ({e.get('title') or 'untitled'})")
@@ -1942,7 +2038,7 @@ def _resolve_ledger_id(raw_id: str, entries: list) -> str:
     die(f"no active ledger conversation matches '{raw_id}' (see: agy ledger)", EXIT_ERR)
 
 
-def _cmd_ledger_keep(ids: list, keep: bool, reason: str = ""):
+def _cmd_ledger_keep(ids: list, keep: bool, reason: str = "", as_json: bool = False):
     entries = _read_ledger()
     by_id = {str(e.get("conversationId") or ""): e for e in entries if e.get("conversationId")}
     resolved = []
@@ -1951,28 +2047,34 @@ def _cmd_ledger_keep(ids: list, keep: bool, reason: str = ""):
         if cid not in resolved:
             resolved.append(cid)
     ev = "kept" if keep else "unkept"
+    updated = []
     for cid in resolved:
         row = {"ts": _now_iso(), "event": ev, "conversationId": cid}
         if keep:
             row["reason"] = reason
         _append_ledger(row)
-        title = str((by_id.get(cid) or {}).get("title") or "") or "untitled"
-        if keep and reason:
-            print(f"kept {cid} ({title}) — {reason}")
-        else:
-            print(f"{ev} {cid} ({title})")
+        updated.append(row)
+        if not as_json:
+            title = str((by_id.get(cid) or {}).get("title") or "") or "untitled"
+            if keep and reason:
+                print(f"kept {cid} ({title}) — {reason}")
+            else:
+                print(f"{ev} {cid} ({title})")
+    if as_json:
+        print(json.dumps({"event": ev, "entries": updated}, indent=2, ensure_ascii=False))
 
 
 def cmd_ledger(args):
+    as_json = bool(getattr(args, "json", False))
     if getattr(args, "ledger_cmd", None) == "adopt":
-        return _cmd_ledger_adopt(args.ids)
+        return _cmd_ledger_adopt(args.ids, as_json=as_json)
     if getattr(args, "ledger_cmd", None) == "reconcile":
-        return _cmd_ledger_reconcile()
+        return _cmd_ledger_reconcile(as_json=as_json)
     if getattr(args, "ledger_cmd", None) == "keep":
-        return _cmd_ledger_keep(args.ids, keep=True, reason=args.reason)
+        return _cmd_ledger_keep(args.ids, keep=True, reason=args.reason, as_json=as_json)
     if getattr(args, "ledger_cmd", None) == "unkeep":
-        return _cmd_ledger_keep(args.ids, keep=False)
-    return _cmd_ledger_list()
+        return _cmd_ledger_keep(args.ids, keep=False, as_json=as_json)
+    return _cmd_ledger_list(as_json=as_json)
 
 
 # --------------------------------------------------------------------------- gc
@@ -2736,8 +2838,35 @@ def _cmd_models_catalog(args):
     if cat is None:
         die(f"could not read the live model catalog from the daemon: {why}\n"
             "(the old Gemini API listing is still at: agy models --api)", EXIT_NO_DAEMON)
+    as_json = bool(getattr(args, "json", False))
     needle = (args.filter or "").lower()
     rows = sorted(cat["models"].items(), key=lambda kv: (not kv[1]["picker"], kv[0]))
+    if as_json:
+        models_out = []
+        hidden = 0
+        for mid, m in rows:
+            if needle and needle not in mid.lower() and needle not in m["label"].lower():
+                continue
+            if not m["picker"] and not args.all:
+                hidden += 1
+                continue
+            models_out.append({
+                "id": mid,
+                "label": m["label"],
+                "enum": m["enum"],
+                "provider": m["provider"],
+                "disabled": m["disabled"],
+                "picker": m["picker"],
+                "default": mid == cat["default"],
+                "quota": m["quota"],
+            })
+        print(json.dumps({
+            "models": models_out,
+            "tiers": cat["tiers"],
+            "default": cat["default"],
+            "hidden": hidden,
+        }, indent=2, ensure_ascii=False))
+        return
     print(f"{'--model ID':<34} {'LABEL':<32} QUOTA")
     hidden = 0
     any_inferred = False
@@ -3384,6 +3513,22 @@ def _cmd_models_api(args):
     """The Gemini API's own model list (lane 2), kept under `agy models --api`."""
     rows = _api_json("models?pageSize=200").get("models") or []
     needle = (args.filter or "").lower()
+    as_json = bool(getattr(args, "json", False))
+    if as_json:
+        out = []
+        for m in rows:
+            name = str(m.get("name", "")).split("/")[-1]
+            if needle and needle not in name.lower() and needle not in str(m.get("displayName", "")).lower():
+                continue
+            out.append({
+                "model": name,
+                "displayName": m.get("displayName"),
+                "inputTokenLimit": m.get("inputTokenLimit"),
+                "outputTokenLimit": m.get("outputTokenLimit"),
+                "supportedGenerationMethods": m.get("supportedGenerationMethods") or [],
+            })
+        print(json.dumps({"models": out}, indent=2, ensure_ascii=False))
+        return
     print(f"{'MODEL':<38} {'IN':>9} {'OUT':>7}  METHODS")
     for m in rows:
         name = str(m.get("name", "")).split("/")[-1]
@@ -4084,7 +4229,7 @@ def _doctor_m1nd(daemon, mcp_states: list) -> list:
                 checks.append(_doctor_check(
                     "m1nd", "runtime_dir", "WARN", "runtime dir path is not a directory",
                     fix="replace with a mode 0700 directory (see m1nd docs/AGENT-AUTONOMY.md)"))
-            elif mode != 0o700:
+            elif os.name != "nt" and mode != 0o700:
                 checks.append(_doctor_check(
                     "m1nd", "runtime_dir", "WARN", f"mode {oct(mode)} (expected 0o700)",
                     fix="chmod 0700 on M1ND_RUNTIME_DIR (see m1nd docs/AGENT-AUTONOMY.md)"))
@@ -4554,16 +4699,54 @@ def _render_setup_plan(actions: list, notes: list, refusals: list):
         print(f"  how-to-undo: {act['how_to_undo']}")
 
 
+def _wingman_selftest_commands(pdir: Path, profile: str, py_path: str) -> dict:
+    """Read exact hook commands from hooks.json when present; fall back to generated defaults."""
+    cmds = {}
+    hooks_file = pdir / "hooks.json"
+    has_install = (pdir / "install.json").is_file()
+    if hooks_file.is_file():
+        try:
+            data = json.loads(hooks_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        spec = data.get("wingman") if isinstance(data, dict) else None
+        if isinstance(spec, dict):
+            for ev in ("Stop", "PreInvocation"):
+                items = spec.get(ev)
+                if isinstance(items, list) and items and isinstance(items[0], dict):
+                    c = items[0].get("command")
+                    if isinstance(c, str) and c:
+                        cmds[ev] = c
+            if profile == "scoped":
+                pre = spec.get("PreToolUse")
+                if isinstance(pre, list) and pre and isinstance(pre[0], dict):
+                    inner = pre[0].get("hooks")
+                    if isinstance(inner, list) and inner and isinstance(inner[0], dict):
+                        c = inner[0].get("command")
+                        if isinstance(c, str) and c:
+                            cmds["PreToolUse"] = c
+    events = ("Stop", "PreInvocation", "PreToolUse") if profile == "scoped" else ("Stop", "PreInvocation")
+    for ev in events:
+        if ev not in cmds or (sys.platform == "win32" and not has_install and cmds[ev].startswith("./hook.sh ")):
+            cmds[ev] = _wingman_hook_command(ev, plugin_dir=pdir.resolve(), python_exe=py_path)
+    return cmds
+
+
 def _wingman_selftest(plugin_dir: Path, profile: str = "default", python_exe: str = None):
-    """Run hook.sh in plugin_dir against a temp ledger and temp WINGMAN_DIR as the app does."""
+    """Run the hook commands configured in plugin_dir/hooks.json against a temp ledger and WINGMAN_DIR."""
     if profile not in WINGMAN_PROFILES:
         return False, f"unknown wingman profile: {profile!r}"
     pdir = Path(plugin_dir)
-    hook_sh = pdir / "hook.sh"
-    if not hook_sh.is_file() or not os.access(hook_sh, os.X_OK):
-        return False, f"self-test hook not executable at {hook_sh}"
+    hook_py = pdir / "hook.py"
+    if not hook_py.is_file():
+        return False, f"self-test hook not found at {hook_py}"
+    if sys.platform != "win32":
+        hook_sh = pdir / "hook.sh"
+        if not hook_sh.is_file() or not os.access(hook_sh, os.X_OK):
+            return False, f"self-test hook not executable at {hook_sh}"
 
     py_path = python_exe or sys.executable
+    cmds = _wingman_selftest_commands(pdir, profile, py_path)
     in_scope_cid = "11111111-2222-3333-4444-555555555555"
     out_scope_cid = DUMMY_CONV
 
@@ -4593,9 +4776,11 @@ def _wingman_selftest(plugin_dir: Path, profile: str = "default", python_exe: st
 
         def _invoke(event: str, payload: dict):
             raw = json.dumps(payload, separators=(",", ":")) + "\n"
+            cmd = cmds.get(event) or _wingman_hook_command(event, plugin_dir=pdir.resolve(), python_exe=py_path)
+            run_args = cmd if (sys.platform == "win32" and not cmd.startswith("./hook.sh ")) else ["sh", "-c", cmd]
             try:
                 r = subprocess.run(
-                    ["sh", "-c", f"./hook.sh {event}"],
+                    run_args,
                     input=raw,
                     capture_output=True,
                     text=True,
@@ -4604,7 +4789,7 @@ def _wingman_selftest(plugin_dir: Path, profile: str = "default", python_exe: st
                     env=env,
                 )
             except (OSError, subprocess.SubprocessError) as e:
-                return None, f"self-test {event} failed to run hook.sh: {e}"
+                return None, f"self-test {event} failed to run hook: {e}"
             lines = r.stdout.splitlines()
             if r.returncode != 0 or len(lines) != 1:
                 preview = (r.stdout or r.stderr or "").strip()[:120]
@@ -4890,7 +5075,7 @@ def _apply_install_plugin(profile: str = "default", changes: list = None):
             else:
                 os.chmod(dst, 0o644)
 
-        hooks_text = _wingman_hooks_text(profile)
+        hooks_text = _wingman_hooks_text(profile, plugin_dir=copy_dir.resolve(), python_exe=sys.executable)
         hooks_path = copy_dir / "hooks.json"
         hooks_path.write_text(hooks_text, encoding="utf-8")
         os.chmod(hooks_path, 0o644)
@@ -5836,11 +6021,13 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="daemon health, proven gRPC port, m1nd bridge")
-    sub.add_parser("ls", help="list conversations (tolerates legacy .pb)")
+    pls = sub.add_parser("ls", help="list conversations (tolerates legacy .pb)")
+    pls.add_argument("--json", action="store_true", help="print machine-readable JSON")
 
     ps = sub.add_parser("show", help="metadata + brain artifacts + last steps")
     ps.add_argument("conversation", help="conversation id or unique prefix")
     ps.add_argument("--steps", type=int, default=10, help="how many recent steps (default 10)")
+    ps.add_argument("--json", action="store_true", help="print machine-readable JSON")
 
     pt = sub.add_parser("tail", help="render transcript.jsonl")
     pt.add_argument("conversation", help="conversation id or unique prefix")
@@ -5942,19 +6129,25 @@ def main():
     pmo.add_argument("--filter", default="", help="substring of the id/name or label")
     pmo.add_argument("--all", action="store_true", help="also list catalog ids outside the agent picker")
     pmo.add_argument("--raw", action="store_true", help="print the catalog RPCs' raw JSON")
+    pmo.add_argument("--json", action="store_true", help="print machine-readable JSON")
     pmo.add_argument("--api", action="store_true",
                      help="the old listing: Gemini API models with token limits and methods")
 
     pl = sub.add_parser("ledger", help="list, adopt, reconcile, keep, or unkeep agy-managed conversations")
+    pl.add_argument("--json", action="store_true", help="print machine-readable JSON")
     pl_sub = pl.add_subparsers(dest="ledger_cmd")
     pla = pl_sub.add_parser("adopt", help="adopt existing conversation id(s) into the ledger")
     pla.add_argument("ids", nargs="+", help="conversation id(s) or unique prefix(es)")
-    pl_sub.add_parser("reconcile", help="mark ledger entries already gone from daemon and brain/ as deleted")
+    pla.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print machine-readable JSON")
+    plr = pl_sub.add_parser("reconcile", help="mark ledger entries already gone from daemon and brain/ as deleted")
+    plr.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print machine-readable JSON")
     plk = pl_sub.add_parser("keep", help="mark ledger conversation(s) as kept so gc will not delete them")
     plk.add_argument("ids", nargs="+", help="conversation id(s) or unique prefix(es) (min 8 chars)")
     plk.add_argument("--reason", default="", help="optional reason for keeping")
+    plk.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print machine-readable JSON")
     plu = pl_sub.add_parser("unkeep", help="remove the kept flag from ledger conversation(s)")
     plu.add_argument("ids", nargs="+", help="conversation id(s) or unique prefix(es) (min 8 chars)")
+    plu.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print machine-readable JSON")
 
     pgr = sub.add_parser("grants", help="inspect or manage Antigravity wildcard permission grants")
     pgr_sub = pgr.add_subparsers(dest="grants_cmd")
