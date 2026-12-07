@@ -21,12 +21,33 @@ sys.modules[loader.name] = agy
 loader.exec_module(agy)
 
 
+def _can_symlink() -> bool:
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "a"
+            src.mkdir()
+            os.symlink(str(src), str(Path(td) / "b"))
+            return True
+    except OSError:
+        return False
+
+
+_CAN_SYMLINK = _can_symlink()
+
+
+def _require_symlink():
+    if not _CAN_SYMLINK:
+        raise unittest.SkipTest("symlinks unavailable on this host")
+
+
 class OfflineTests(unittest.TestCase):
     def setUp(self):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(patch.object(agy.subprocess, "run", side_effect=AssertionError("real subprocess forbidden")))
         self.stack.enter_context(patch.object(agy.urllib.request, "urlopen", side_effect=AssertionError("network forbidden")))
+        self.stack.enter_context(patch.object(agy.sys, "platform", "darwin"))
+        self.stack.enter_context(patch.object(agy, "IS_WINDOWS", False))
         self.stack.enter_context(patch.object(agy, "_api_key", side_effect=AssertionError("credentials forbidden")))
         self.temp = self.stack.enter_context(tempfile.TemporaryDirectory())
         self.wrapper = Path(self.temp) / "agentapi"
@@ -34,6 +55,7 @@ class OfflineTests(unittest.TestCase):
         self.stack.enter_context(patch.object(agy, "AGENTAPI", self.wrapper))
         self.stack.enter_context(patch.object(agy, "APP_LANGUAGE_SERVER", self.server))
         self.stack.enter_context(patch.object(agy.sys, "platform", "darwin"))
+        self.stack.enter_context(patch.object(agy, "IS_WINDOWS", False))
 
     def executable(self, path):
         path.write_text("not executed\n")
@@ -51,7 +73,11 @@ class OfflineTests(unittest.TestCase):
     def test_non_executable_wrapper_uses_app(self):
         self.wrapper.write_text("not executable")
         self.executable(self.server)
-        self.assertEqual(agy._agentapi_command(), [str(self.server), "agentapi"])
+        real_access = os.access
+        ctx = (patch.object(agy.os, "access", side_effect=lambda p, m: False if Path(p) == self.wrapper else real_access(p, m))
+               if os.name == "nt" else contextlib.nullcontext())
+        with ctx:
+            self.assertEqual(agy._agentapi_command(), [str(self.server), "agentapi"])
 
     def test_directory_is_not_wrapper(self):
         self.wrapper.mkdir()
@@ -122,7 +148,8 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(again, [])
         self.assertEqual(allow, ["read_file(/x)", *agy.FULL_PERM_GRANTS])
         self.assertEqual(data["userSettings"]["themeMode"], "DARK")
-        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
 
     def test_full_perm_grants_never_raise_on_a_broken_config(self):
         config = Path(self.temp) / "broken.json"
@@ -240,13 +267,15 @@ def _create_fake_wingman_copy(wingman_dir: Path, plugins_dir: Path, profile: str
                               rev: str = "abc1234", daemon_version: str = "t",
                               setup_dir: Path = None, include_skill: bool = True) -> Path:
     import hashlib, json, shutil
+    _require_symlink()
     src = ROOT / "plugin" / "wingman"
     copy_dir = wingman_dir / "plugin" / f"{rev}-{profile}"
     copy_dir.mkdir(parents=True, exist_ok=True)
     for fname in ("plugin.json", "hook.sh", "hook.py"):
         shutil.copy2(str(src / fname), str(copy_dir / fname))
     (copy_dir / "hooks.json").write_text(
-        json.dumps(agy._wingman_hooks(profile), indent=2) + "\n", encoding="utf-8")
+        json.dumps(agy._wingman_hooks(profile, plugin_dir=copy_dir.resolve(), python_exe=sys.executable),
+                   indent=2) + "\n", encoding="utf-8")
     hashed = ["plugin.json", "hook.sh", "hook.py", "hooks.json"]
     if include_skill:
         skill_dst = copy_dir / "skills" / "agy" / "SKILL.md"
@@ -312,6 +341,9 @@ def fake_rpc_factory(replies, calls=None):
     return fake
 
 
+REAL_AGY_GIT_REV = agy._agy_git_rev
+
+
 class OfflineBase(unittest.TestCase):
     """Every daemon/network/subprocess path blocked; tests opt into synthetic RPC replies."""
     def setUp(self):
@@ -327,6 +359,9 @@ class OfflineBase(unittest.TestCase):
         self.stack.enter_context(patch.object(agy.time, "sleep", lambda s: None))
         self.daemon = agy.Daemon(pid=1, port=2, token="synthetic-test-token", version="t")
         self.stack.enter_context(patch.object(agy, "discover", return_value=self.daemon))
+        # Vendored copies (e.g. inside pathos) have no .git beside agy.py, so the real
+        # _agy_git_rev() falls back to v<version>. Pin the synthetic rev the fixtures use.
+        self.stack.enter_context(patch.object(agy, "_agy_git_rev", return_value="abc1234"))
         self.temp = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         # Hermetic app binaries: doctor must not depend on whether this host has Antigravity.
         fake_bin = self.temp / "app_bin"
@@ -912,7 +947,7 @@ class LedgerTests(OfflineBase):
         self.assertIn("deleted", out)
 
     def test_ledger_writes_take_flock(self):
-        import fcntl
+        fcntl = agy.fcntl
         calls = []
         real_flock = fcntl.flock
 
@@ -2010,6 +2045,8 @@ class GrantsConsentTests(OfflineBase):
 
 class InstallerTests(unittest.TestCase):
     def setUp(self):
+        if os.name == "nt" or not (ROOT / "install-codex.sh").is_file() or not (ROOT / "install.sh").is_file():
+            self.skipTest("standalone POSIX installers not vendored")
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.home = Path(self.temp.name)
@@ -2104,7 +2141,7 @@ class DoctorTests(OfflineBase):
         self.assertEqual(summary["exit"], 0)
         by_name = {(c["section"], c["name"]): c for c in checks}
         self.assertEqual(by_name[("runtime", "python")]["level"], "OK")
-        self.assertIn("abc1234", by_name[("runtime", "agy")]["detail"])
+        self.assertIn(agy._agy_git_rev(), by_name[("runtime", "agy")]["detail"])
         self.assertEqual(by_name[("app", "daemon")]["level"], "OK")
         self.assertNotIn(self.daemon.token, out)
         self.assertEqual(by_name[("models", "catalog")]["level"], "OK")
@@ -2161,7 +2198,8 @@ class DoctorTests(OfflineBase):
             "GetCascadeModelConfigData": CONFIG,
             "RetrieveUserQuotaSummary": self.quota_ok,
         })
-        with patch.object(agy, "_run", side_effect=OSError("no git")):
+        with patch.object(agy, "_agy_git_rev", REAL_AGY_GIT_REV), \
+                patch.object(agy, "_run", side_effect=OSError("no git")):
             code, out, _ = self.run_main("doctor", "--json")
         self.assertEqual(code, 0)
         by_name = {(c["section"], c["name"]): c for c in json.loads(out)["checks"]}
@@ -2383,9 +2421,10 @@ class DoctorTests(OfflineBase):
         self.assertEqual(by_name[("m1nd", "env")]["level"], "WARN")
         self.assertIn("M1ND_WORKSPACE_ROOT", by_name[("m1nd", "env")]["detail"])
         self.assertIn("docs/AGENT-AUTONOMY.md", by_name[("m1nd", "env")]["fix"])
-        self.assertEqual(by_name[("m1nd", "runtime_dir")]["level"], "WARN")
-        self.assertIn("0o755", by_name[("m1nd", "runtime_dir")]["detail"])
-        self.assertIn("docs/AGENT-AUTONOMY.md", by_name[("m1nd", "runtime_dir")]["fix"])
+        if os.name != "nt":
+            self.assertEqual(by_name[("m1nd", "runtime_dir")]["level"], "WARN")
+            self.assertIn("0o755", by_name[("m1nd", "runtime_dir")]["detail"])
+            self.assertIn("docs/AGENT-AUTONOMY.md", by_name[("m1nd", "runtime_dir")]["fix"])
 
     def test_doctor_wingman_check_all_three_states(self):
         import json, shutil
@@ -2559,6 +2598,7 @@ class DoctorTests(OfflineBase):
         self.assertEqual(by0[("agents", "antigravity")]["level"], "SKIP")
 
         # 2. Claude absent (INFO), Codex symlink (WARN), wingman not installed (INFO)
+        _require_symlink()
         self.claude_home.mkdir()
         self.codex_home.mkdir()
         (self.codex_home / "skills").mkdir()
@@ -2708,26 +2748,28 @@ class DoctorTests(OfflineBase):
         self.assertEqual(by1[("agents", "claude_code")].get("fix") or "", "")
 
         # 3. Symlinked skills/ parent dir -> refused in plan, WARN in doctor without "setup --apply", nothing written through it
-        outside = self.temp / "elsewhere"
-        outside.mkdir()
-        (codex_skill_dir / "SKILL.md").unlink()
-        (codex_skill_dir / "notes.md").unlink()
-        codex_skill_dir.rmdir()
-        (self.codex_home / "skills").rmdir()
-        os.symlink(str(outside), str(self.codex_home / "skills"))
+        if _CAN_SYMLINK:
+            outside = self.temp / "elsewhere"
+            outside.mkdir()
+            (codex_skill_dir / "SKILL.md").unlink()
+            (codex_skill_dir / "notes.md").unlink()
+            codex_skill_dir.rmdir()
+            (self.codex_home / "skills").rmdir()
+            os.symlink(str(outside), str(self.codex_home / "skills"))
 
-        actions2, _notes2, refusals2 = agy._setup_plan()
-        self.assertNotIn("teach-codex", [a["id"] for a in actions2])
-        self.assertTrue(any("teach-codex" in r and "symlink" in r for r in refusals2), refusals2)
-        c2, o2, e2 = self.run_main("doctor", "--json")
-        self.assertEqual(c2, 0, e2)
-        by2 = {(c["section"], c["name"]): c for c in json.loads(o2)["checks"]}
-        self.assertEqual(by2[("agents", "codex")]["level"], "WARN")
-        self.assertIn("symlink", by2[("agents", "codex")]["detail"])
-        self.assertNotIn("setup --apply", by2[("agents", "codex")].get("fix") or "")
-        self.assertEqual(list(outside.iterdir()), [])
+            actions2, _notes2, refusals2 = agy._setup_plan()
+            self.assertNotIn("teach-codex", [a["id"] for a in actions2])
+            self.assertTrue(any("teach-codex" in r and "symlink" in r for r in refusals2), refusals2)
+            c2, o2, e2 = self.run_main("doctor", "--json")
+            self.assertEqual(c2, 0, e2)
+            by2 = {(c["section"], c["name"]): c for c in json.loads(o2)["checks"]}
+            self.assertEqual(by2[("agents", "codex")]["level"], "WARN")
+            self.assertIn("symlink", by2[("agents", "codex")]["detail"])
+            self.assertNotIn("setup --apply", by2[("agents", "codex")].get("fix") or "")
+            self.assertEqual(list(outside.iterdir()), [])
 
         # 4. Orphan SKILL.md.agy-tmp-* is ignored in plan/doctor (stale SKILL.md -> differs) and cleaned during apply
+        _require_symlink()
         (claude_skill_dir / "SKILL.md").write_text("stale", encoding="utf-8")
         actions3, _notes3, _refusals3 = agy._setup_plan()
         self.assertIn("teach-claude-code", [a["id"] for a in actions3])
@@ -2830,6 +2872,7 @@ class WingmanHookTests(unittest.TestCase):
             {"decision": "ask"},
         )
 
+    @unittest.skipIf(os.name == "nt", "hook.sh requires POSIX sh")
     def test_hook_sh_non_json_success_output_is_neutral(self):
         import json
         self._write_dispatched(self.CID)
@@ -2842,10 +2885,12 @@ class WingmanHookTests(unittest.TestCase):
         self.assertEqual(self._run_hook(self.HOOK_SH, "Stop", pre_payload), {})
 
     def test_hook_answers_fast_while_another_process_holds_the_ledger_lock(self):
-        import fcntl, json, time
+        import json, time
+        fcntl = agy.fcntl
         self._write_dispatched(self.CID)
         payload = json.dumps({"conversationId": self.CID, "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}})
-        with open(self.ledger, "a") as held:
+        lock_target = self.ledger.with_name(self.ledger.name + ".lock") if os.name == "nt" else self.ledger
+        with open(lock_target, "a") as held:
             fcntl.flock(held.fileno(), fcntl.LOCK_EX)
             t0 = time.monotonic()
             out = self._run_hook(self.HOOK_PY, "PreToolUse", payload)
@@ -2854,6 +2899,7 @@ class WingmanHookTests(unittest.TestCase):
         self.assertEqual(out, {"decision": "allow"})
         self.assertLess(elapsed, 3.0)
 
+    @unittest.skipIf(os.name == "nt", "hook.sh requires POSIX sh")
     def test_hook_sh_missing_python_and_failing_python_return_neutral(self):
         import json
         self._write_dispatched(self.CID)
@@ -2908,28 +2954,41 @@ class WingmanHookTests(unittest.TestCase):
 
     def test_wingman_hooks_profiles_pin_both_shapes(self):
         import json
-        default_hooks = agy._wingman_hooks("default")
-        self.assertEqual(default_hooks, {
-            "wingman": {
-                "Stop": [{"type": "command", "command": "./hook.sh Stop", "timeout": 5}],
-                "PreInvocation": [{"type": "command", "command": "./hook.sh PreInvocation", "timeout": 5}],
-            }
-        })
-        self.assertNotIn("PreToolUse", default_hooks["wingman"])
+        with patch.object(agy.sys, "platform", "linux"):
+            default_hooks = agy._wingman_hooks("default")
+            self.assertEqual(default_hooks, {
+                "wingman": {
+                    "Stop": [{"type": "command", "command": "./hook.sh Stop", "timeout": 5}],
+                    "PreInvocation": [{"type": "command", "command": "./hook.sh PreInvocation", "timeout": 5}],
+                }
+            })
+            self.assertNotIn("PreToolUse", default_hooks["wingman"])
 
-        scoped_hooks = agy._wingman_hooks("scoped")
-        self.assertEqual(scoped_hooks, {
-            "wingman": {
-                "PreToolUse": [{
-                    "matcher": "*",
-                    "hooks": [{"type": "command", "command": "./hook.sh PreToolUse", "timeout": 5}],
-                }],
-                "Stop": [{"type": "command", "command": "./hook.sh Stop", "timeout": 5}],
-                "PreInvocation": [{"type": "command", "command": "./hook.sh PreInvocation", "timeout": 5}],
-            }
-        })
-        ref_hooks = json.loads((self.PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8"))
-        self.assertEqual(scoped_hooks, ref_hooks)
+            scoped_hooks = agy._wingman_hooks("scoped")
+            self.assertEqual(scoped_hooks, {
+                "wingman": {
+                    "PreToolUse": [{
+                        "matcher": "*",
+                        "hooks": [{"type": "command", "command": "./hook.sh PreToolUse", "timeout": 5}],
+                    }],
+                    "Stop": [{"type": "command", "command": "./hook.sh Stop", "timeout": 5}],
+                    "PreInvocation": [{"type": "command", "command": "./hook.sh PreInvocation", "timeout": 5}],
+                }
+            })
+            ref_hooks = json.loads((self.PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8"))
+            self.assertEqual(scoped_hooks, ref_hooks)
+
+        with patch.object(agy.sys, "platform", "win32"):
+            win_hooks = agy._wingman_hooks("scoped", plugin_dir=self.PLUGIN_DIR, python_exe="py.exe")
+            hook_py = str((self.PLUGIN_DIR / "hook.py").resolve())
+            self.assertEqual(
+                win_hooks["wingman"]["Stop"][0]["command"],
+                subprocess.list2cmdline(["py.exe", hook_py, "Stop"]),
+            )
+            self.assertEqual(
+                win_hooks["wingman"]["PreToolUse"][0]["hooks"][0]["command"],
+                subprocess.list2cmdline(["py.exe", hook_py, "PreToolUse"]),
+            )
 
         with self.assertRaises(ValueError):
             agy._wingman_hooks("unknown")
@@ -3120,6 +3179,7 @@ class WingmanHookTests(unittest.TestCase):
         events = [json.loads(line) for line in (self.wingman_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual([e["event"] for e in events], ["terminate"])
 
+    @unittest.skipIf(os.name == "nt", "hook.sh requires POSIX sh")
     def test_hook_sh_uses_isolated_mode_ignoring_pythonpath(self):
         import json
         poison_dir = self.temp / "poison_py"
@@ -3144,6 +3204,7 @@ class WingmanHookTests(unittest.TestCase):
         self.assertEqual(json.loads(res.stdout), {"decision": "ask"})
 
 
+@unittest.skipUnless(_CAN_SYMLINK, "symlinks unavailable on this host")
 class SwapSymlinkTests(unittest.TestCase):
     def test_swap_symlink_replaces_atomically_and_keeps_old_link_on_failure(self):
         with tempfile.TemporaryDirectory() as td:
@@ -3314,7 +3375,9 @@ class SetupTests(OfflineBase):
         import shutil
         for fname in ("hook.sh", "hook.py"):
             shutil.copy2(str(self.plugin_src / fname), str(real_dir / fname))
-        (real_dir / "hooks.json").write_text(json.dumps(agy._wingman_hooks("scoped")), encoding="utf-8")
+        (real_dir / "hooks.json").write_text(
+            json.dumps(agy._wingman_hooks("scoped", plugin_dir=real_dir.resolve())), encoding="utf-8"
+        )
         (real_dir / "install.json").write_text(json.dumps({"profile": "scoped", "rev": "abc1234"}), encoding="utf-8")
         self.wingman_dir.mkdir(parents=True, exist_ok=True)
         (self.wingman_dir / "python").write_text(sys.executable + "\n", encoding="utf-8")
@@ -3357,12 +3420,14 @@ class SetupTests(OfflineBase):
 
     def test_setup_install_plugin_creates_dir_0700_python_and_symlink_and_undoes(self):
         import hashlib, json
+        _require_symlink()
         self.use_rpc({"GetMcpServerStates": {"states": []}})
         with patch.object(agy.sys.stdin, "isatty", return_value=True), \
              patch("builtins.input", return_value="y"):
             code, out, err = self.run_main("setup", "--apply")
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.wingman_dir.stat().st_mode & 0o777, 0o700)
+        if os.name != "nt":
+            self.assertEqual(self.wingman_dir.stat().st_mode & 0o777, 0o700)
         py_file = self.wingman_dir / "python"
         self.assertEqual(py_file.read_text(encoding="utf-8").strip(), sys.executable)
         copy_dir = self.wingman_dir / "plugin" / "abc1234-default"
@@ -3370,7 +3435,8 @@ class SetupTests(OfflineBase):
         link = self.plugins_dir / "wingman"
         self.assertTrue(link.is_symlink())
         self.assertEqual(link.resolve(), copy_dir.resolve())
-        self.assertEqual(json.loads((copy_dir / "hooks.json").read_text(encoding="utf-8")), agy._wingman_hooks("default"))
+        self.assertEqual(json.loads((copy_dir / "hooks.json").read_text(encoding="utf-8")),
+                         agy._wingman_hooks("default", plugin_dir=copy_dir.resolve()))
         inst = json.loads((copy_dir / "install.json").read_text(encoding="utf-8"))
         self.assertEqual(inst["rev"], "abc1234")
         self.assertEqual(inst["profile"], "default")
@@ -3400,6 +3466,7 @@ class SetupTests(OfflineBase):
 
     def test_setup_install_plugin_pinned_copy_isolated_from_repo_edits_and_undo_keeps_preexisting_dir(self):
         import shutil
+        _require_symlink()
         self.use_rpc({"GetMcpServerStates": {"states": []}})
         repo_copy = self.temp / "repo_plugin"
         shutil.copytree(str(self.plugin_src), str(repo_copy))
@@ -3436,6 +3503,7 @@ class SetupTests(OfflineBase):
 
     def test_setup_manifest_is_saved_after_each_action_even_if_a_later_one_crashes(self):
         import json
+        _require_symlink()
         self.use_rpc({"GetMcpServerStates": {"states": []}})
         self.gemini_config.write_text(json.dumps({
             "userSettings": {"globalPermissionGrants": {"allow": list(agy.FULL_PERM_GRANTS)}},
@@ -3451,6 +3519,7 @@ class SetupTests(OfflineBase):
         self.assertTrue((self.plugins_dir / "wingman").is_symlink())
 
     def test_setup_install_plugin_restores_a_replaced_python_file_on_undo(self):
+        _require_symlink()
         self.use_rpc({"GetMcpServerStates": {"states": []}})
         self.wingman_dir.mkdir(parents=True, exist_ok=True)
         py_file = self.wingman_dir / "python"
@@ -3471,6 +3540,7 @@ class SetupTests(OfflineBase):
         self.assertFalse((self.plugins_dir / "wingman").is_symlink())
 
     def test_setup_adopts_unmanaged_wingman_link_and_undo_restores_old_target(self):
+        _require_symlink()
         self.use_rpc({"GetMcpServerStates": {"states": []}})
         legacy_dir = self.wingman_dir / "plugin" / "a136513-nopretool"
         legacy_dir.mkdir(parents=True)
@@ -3552,12 +3622,16 @@ class SetupTests(OfflineBase):
         self.assertFalse((self.wingman_dir / "python").exists())
         self.assertFalse((self.wingman_dir / "plugin" / "abc1234-default").exists())
 
-        # Also verify non-JSON garbage from a broken hook.sh aborts self-test with no symlink
+        # Also verify non-JSON garbage from a broken hook aborts self-test with no symlink
         fake_src = self.temp / "fake_wingman"
         shutil.copytree(str(self.plugin_src), str(fake_src))
-        fake_hook = fake_src / "hook.sh"
-        fake_hook.write_text("#!/bin/sh\necho 'not-json-garbage'\nexit 0\n", encoding="utf-8")
-        fake_hook.chmod(0o755)
+        if os.name == "nt":
+            fake_hook = fake_src / "hook.py"
+            fake_hook.write_text("print('not-json-garbage')\n", encoding="utf-8")
+        else:
+            fake_hook = fake_src / "hook.sh"
+            fake_hook.write_text("#!/bin/sh\necho 'not-json-garbage'\nexit 0\n", encoding="utf-8")
+            fake_hook.chmod(0o755)
         with patch.object(agy, "_wingman_source_dir", return_value=fake_src), \
              patch.object(agy.sys.stdin, "isatty", return_value=True), \
              patch("builtins.input", return_value="y"):
@@ -3568,6 +3642,7 @@ class SetupTests(OfflineBase):
         self.assertFalse((self.wingman_dir / "plugin" / "abc1234-default").exists())
 
     def test_setup_install_plugin_replaces_foreign_symlink_and_restores_on_undo(self):
+        _require_symlink()
         self.use_rpc({"GetMcpServerStates": {"states": []}})
         foreign = self.temp / "foreign_plugin"
         foreign.mkdir()
@@ -3627,7 +3702,8 @@ class SetupTests(OfflineBase):
         new_cfg = json.loads(self.gemini_config.read_text(encoding="utf-8"))
         self.assertEqual(new_cfg["userSettings"]["globalPermissionGrants"]["allow"], ["read_file(/keep)", "mcp(ok)"])
         self.assertEqual(new_cfg["userSettings"]["themeMode"], "DARK")
-        self.assertEqual(self.gemini_config.stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(self.gemini_config.stat().st_mode & 0o777, 0o600)
         self.assertFalse(self.consent.exists())
 
         mf_path, mf = self._latest_manifest()
@@ -3741,6 +3817,7 @@ class SetupTests(OfflineBase):
 
     def test_setup_scoped_flag_hides_scoped_approvals_by_default_and_gates_on_scoped_selftest(self):
         import json
+        _require_symlink()
         self.gemini_config.write_text(json.dumps({
             "userSettings": {"globalPermissionGrants": {"allow": list(agy.FULL_PERM_GRANTS)}},
         }), encoding="utf-8")
@@ -3925,7 +4002,8 @@ class SetupTests(OfflineBase):
         claude_file = claude_target / "SKILL.md"
         self.assertTrue(claude_file.is_file())
         self.assertFalse(claude_target.is_symlink())
-        self.assertEqual(claude_file.stat().st_mode & 0o777, 0o644)
+        if os.name != "nt":
+            self.assertEqual(claude_file.stat().st_mode & 0o777, 0o644)
         self.assertEqual(claude_file.read_bytes(), src_bytes)
         _, mf1 = self._latest_manifest()
         ch1 = mf1["actions"][0]["changes"][0]
@@ -3946,6 +4024,7 @@ class SetupTests(OfflineBase):
         self.claude_home.rmdir()
 
         # Case 2: dangling symlink in codex_home
+        _require_symlink()
         self.codex_home.mkdir()
         (self.codex_home / "skills").mkdir()
         codex_target = self.codex_home / "skills" / "agy"
@@ -3999,6 +4078,7 @@ class SetupTests(OfflineBase):
 
     def test_setup_teach_symlink_restored_on_interrupt_and_loop_does_not_crash(self):
         import tempfile
+        _require_symlink()
         tmp = Path(tempfile.mkdtemp(dir=str(self.temp)))
         codex_home = tmp / "codex"
         (codex_home / "skills").mkdir(parents=True)
@@ -4023,6 +4103,7 @@ class SetupTests(OfflineBase):
 
     def test_setup_teach_codex_symlink_restored_when_install_fails_midway(self):
         import tempfile
+        _require_symlink()
         tmp = Path(tempfile.mkdtemp(dir=str(self.temp)))
         codex_home = tmp / "codex"
         (codex_home / "skills").mkdir(parents=True)
@@ -4093,7 +4174,8 @@ class SetupTests(OfflineBase):
         self.assertEqual(c1, 0, e1)
         src_bytes = (ROOT / "skills" / "agy" / "SKILL.md").read_bytes()
         self.assertEqual(claude_md.read_bytes(), src_bytes)
-        self.assertEqual(stat.S_IMODE(claude_md.stat().st_mode), 0o644)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(claude_md.stat().st_mode), 0o644)
 
         # Tamper with claude backup file -> undo refuses to restore claude from altered backup
         run_dirs = sorted(p for p in self.setup_dir.iterdir() if p.is_dir())
@@ -4102,7 +4184,8 @@ class SetupTests(OfflineBase):
             ch for a in mf_data["actions"] for ch in a.get("changes", [])
             if ch.get("host") == "claude-code"
         )
-        self.assertEqual(claude_ch["previous"]["mode"], 0o640)
+        if os.name != "nt":
+            self.assertEqual(claude_ch["previous"]["mode"], 0o640)
         bak_path = Path(claude_ch["previous"]["backup"])
         orig_bak = bak_path.read_bytes()
         bak_path.write_bytes(b"tampered!\n")
@@ -4129,7 +4212,8 @@ class SetupTests(OfflineBase):
             u2, _, ue2 = self.run_main("setup", "--undo")
         self.assertEqual(u2, 0, ue2)
         self.assertEqual(claude_md.read_bytes(), b"custom claude 0640\n")
-        self.assertEqual(stat.S_IMODE(claude_md.stat().st_mode), 0o640)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(claude_md.stat().st_mode), 0o640)
         codex_target = self.codex_home / "skills" / "agy"
         self.assertTrue(codex_target.is_symlink())
         self.assertEqual(os.readlink(str(codex_target)), str(old_codex_dir))
@@ -4255,6 +4339,7 @@ class SetupTests(OfflineBase):
         self.assertIn("installed copy changed since install", by_name2[("permissions", "wingman")]["detail"])
 
     def test_setup_install_plugin_same_rev_creates_fresh_dir_and_undo_restores_old_link(self):
+        _require_symlink()
         self.use_rpc({"GetMcpServerStates": {"states": []}})
         with patch.object(agy.sys.stdin, "isatty", return_value=True), \
              patch("builtins.input", return_value="y"):
@@ -4301,6 +4386,8 @@ class ApiKeyTests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         self.stack.enter_context(patch.object(agy.subprocess, "run", side_effect=AssertionError("real subprocess forbidden")))
         self.stack.enter_context(patch.object(agy.urllib.request, "urlopen", side_effect=AssertionError("network forbidden")))
+        self.stack.enter_context(patch.object(agy.sys, "platform", "darwin"))
+        self.stack.enter_context(patch.object(agy, "IS_WINDOWS", False))
 
     def test_api_account_default_env_override_and_no_account_fallback(self):
         import getpass
@@ -4356,6 +4443,8 @@ class SetupApiKeyTests(OfflineBase):
     def setUp(self):
         self._real_api_key = agy._api_key
         super().setUp()
+        self.stack.enter_context(patch.object(agy.sys, "platform", "darwin"))
+        self.stack.enter_context(patch.object(agy, "IS_WINDOWS", False))
         self.home = self.temp / "home"
         self.home.mkdir()
         self.setup_dir = self.temp / "setup"
@@ -5014,6 +5103,158 @@ class SetupApiKeyTests(OfflineBase):
         self.assertIn("changed since setup", msg)
         self.assertEqual(del_calls, [])
         self._assert_no_secret_leaked(msg, other_secret)
+
+
+class JsonAndWindowsHookTests(OfflineBase):
+    def test_ls_show_ledger_models_json_output(self):
+        import json, shutil, sqlite3
+        # 1. ls --json empty -> {"conversations": []}
+        c0, o0, e0 = self.run_main("ls", "--json")
+        self.assertEqual(c0, 0, e0)
+        self.assertEqual(json.loads(o0), {"conversations": []})
+
+        # 2. ls --json with db + pb conversations
+        agy_home = Path(os.environ["AGY_BRIDGE_HOME"])
+        conv_dir = agy_home / "conversations"
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        cid_db = "11111111-2222-3333-4444-555555555555"
+        cid_pb = "22222222-3333-4444-5555-666666666666"
+        conn = sqlite3.connect(str(conv_dir / f"{cid_db}.db"))
+        conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER)")
+        conn.execute("INSERT INTO steps VALUES (0, 1, 2)")
+        conn.commit()
+        conn.close()
+        (conv_dir / f"{cid_pb}.pb").write_bytes(b"pb")
+        brain_db = agy_home / "brain" / cid_db
+        brain_db.mkdir(parents=True, exist_ok=True)
+        (brain_db / "plan.md").write_text("# Plan\n", encoding="utf-8")
+        (brain_db / "plan.md.metadata.json").write_text(json.dumps({
+            "summary": "Demo task",
+            "userFacing": True,
+            "updatedAt": "2026-12-06T00:00:00Z",
+        }), encoding="utf-8")
+        logs_dir = brain_db / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        (logs_dir / "transcript.jsonl").write_text('{"step_index":0,"type":"user"}\n', encoding="utf-8")
+
+        with patch.object(agy, "_agy_home", return_value=agy_home):
+            c_ls, o_ls, e_ls = self.run_main("ls", "--json")
+            self.assertEqual(c_ls, 0, e_ls)
+            ls_data = json.loads(o_ls)
+            by_id = {row["id"]: row for row in ls_data["conversations"]}
+            self.assertEqual(by_id[cid_db]["format"], "db")
+            self.assertEqual(by_id[cid_db]["steps"], 1)
+            self.assertEqual(by_id[cid_db]["title"], "Demo task")
+            self.assertEqual(by_id[cid_pb]["format"], "pb")
+            self.assertTrue(by_id[cid_pb]["legacy"])
+
+            # 3. show --json
+            self.use_rpc({
+                "GetCascadeTrajectoryGeneratorMetadata": {
+                    "generatorMetadata": [{"chatModel": {"responseModel": "gemini-4-hydrogen-high", "modelDisplayName": "Hydrogen High"}}],
+                },
+            })
+            with patch.object(agy, "_agentapi", return_value=('{"ok":true,"conversationId":"' + cid_db + '"}', "ok", None)):
+                c_sh, o_sh, e_sh = self.run_main("show", cid_db, "--steps", "5", "--json")
+            self.assertEqual(c_sh, 0, e_sh)
+            sh_data = json.loads(o_sh)
+            self.assertEqual(sh_data["conversationId"], cid_db)
+            self.assertEqual(sh_data["metadata"]["ok"], True)
+            self.assertEqual(sh_data["ran_models"][0]["model"], "gemini-4-hydrogen-high")
+            self.assertEqual(sh_data["total_steps"], 1)
+            self.assertEqual(len(sh_data["steps"]), 1)
+            self.assertTrue(sh_data["transcript"].endswith("transcript.jsonl"))
+
+        # 4. ledger --json and ledger keep --json
+        self.ledger.write_text(json.dumps({
+            "ts": "2026-12-06T00:00:00Z",
+            "event": "verified",
+            "conversationId": cid_db,
+            "requested_model": "gemini-4-hydrogen-high",
+            "ran_model": "gemini-4-hydrogen-high",
+            "title": "Demo",
+            "project": "p1",
+        }) + "\n", encoding="utf-8")
+        c_lk, o_lk, e_lk = self.run_main("ledger", "keep", cid_db[:8], "--reason", "pin", "--json")
+        self.assertEqual(c_lk, 0, e_lk)
+        self.assertEqual(json.loads(o_lk)["event"], "kept")
+        c_led, o_led, e_led = self.run_main("ledger", "--json")
+        self.assertEqual(c_led, 0, e_led)
+        led_data = json.loads(o_led)
+        self.assertEqual(len(led_data["entries"]), 1)
+        self.assertTrue(led_data["entries"][0]["kept"])
+        self.assertIn("kept", led_data["entries"][0]["flags"])
+
+        # 5. models --json
+        self.use_rpc({"GetAvailableModels": AVAILABLE, "GetCascadeModelConfigData": CONFIG})
+        c_mod, o_mod, e_mod = self.run_main("models", "--json")
+        self.assertEqual(c_mod, 0, e_mod)
+        mod_data = json.loads(o_mod)
+        self.assertIn("models", mod_data)
+        self.assertIn("tiers", mod_data)
+        self.assertTrue(any(m["id"] == "gemini-4-hydrogen-high" for m in mod_data["models"]))
+
+        # 6. _wingman_selftest uses exact hooks.json command on installed copy
+        copy_dir = self.temp / "installed-wingman"
+        shutil.copytree(str(ROOT / "plugin" / "wingman"), str(copy_dir))
+        (copy_dir / "install.json").write_text('{"rev":"abc","profile":"default"}\n', encoding="utf-8")
+        (copy_dir / "hooks.json").write_text(json.dumps({
+            "wingman": {
+                "Stop": [{"type": "command", "command": "nonexistent-hook-cmd-xyz Stop", "timeout": 5}],
+                "PreInvocation": [{"type": "command", "command": "nonexistent-hook-cmd-xyz PreInvocation", "timeout": 5}],
+            }
+        }), encoding="utf-8")
+        with patch.object(agy.subprocess, "run", side_effect=self._real_subprocess_run):
+            ok_bad, err_bad = agy._wingman_selftest(copy_dir, "default")
+            self.assertFalse(ok_bad)
+            self.assertIn("self-test", err_bad)
+
+            (copy_dir / "hooks.json").write_text(
+                agy._wingman_hooks_text("scoped", plugin_dir=copy_dir.resolve(), python_exe=sys.executable),
+                encoding="utf-8",
+            )
+            ok_good, err_good = agy._wingman_selftest(copy_dir, "scoped")
+            self.assertTrue(ok_good, err_good)
+
+
+def _load_hook():
+    spec = importlib.util.spec_from_file_location("wingman_hook", ROOT / "plugin" / "wingman" / "hook.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class WingmanTripwireTests(unittest.TestCase):
+    def test_blocked_commands_match_with_flags_and_wrappers(self):
+        hook = _load_hook()
+        for cmd in [
+            "agy setup --apply",
+            "agy.py setup --yes --apply",
+            "python agy.py --verbose setup --undo",
+            "agy.cmd grants enable",
+            "agy grants --json enable",
+            "agy ledger --json adopt 12345678",
+            "pathos agent ledger adopt 12345678",
+            "AGY   Setup\t--Apply",
+        ]:
+            self.assertTrue(hook._is_blocked_command({"CommandLine": cmd}), cmd)
+
+    def test_safe_commands_pass(self):
+        hook = _load_hook()
+        for cmd in [
+            "agy setup",
+            "agy doctor",
+            "agy grants",
+            "agy ledger",
+            "agy ledger keep 12345678 --reason apply",
+            "echo setup --apply",
+            "pathos status",
+        ]:
+            self.assertFalse(hook._is_blocked_command({"CommandLine": cmd}), cmd)
+
+    def test_lock_wait_is_bounded(self):
+        hook = _load_hook()
+        self.assertLess(hook.LOCK_WAIT_S, 5.0)
 
 
 if __name__ == "__main__":
